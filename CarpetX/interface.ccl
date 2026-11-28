@@ -42,11 +42,23 @@ CCTK_INT FUNCTION MultiPatch_GetBoundarySpecification2( \
 USES FUNCTION MultiPatch_GetBoundarySpecification2 \
 
 # Patch interpolation
+#
+# Three arguments, as upstream: BUGFIX_TODO.md step B3 removed the
+# apply_slave_writes gate together with the bootstrap call it existed for.
+# SyncGroupsByDirI now calls this once per sync, so no call can read another
+# call's output and slave_overlap's write-back needs no gate.
 void FUNCTION MultiPatch_Interpolate( \
   CCTK_POINTER_TO_CONST IN cctkGH, \
   CCTK_INT IN nvars, \
   CCTK_INT ARRAY IN varinds)
 USES FUNCTION MultiPatch_Interpolate
+
+# AMR-B4b: does MultiPatch_Interpolate write cells inside a patch's valid
+# region, and therefore leave their inter-box ghost copies stale?  See
+# `reshare_interior_writes` in src/schedule.cxx.  Optional: a multipatch thorn
+# that does not provide it is assumed to write interior cells.
+CCTK_INT FUNCTION MultiPatch_InterpolateWritesInterior()
+USES FUNCTION MultiPatch_InterpolateWritesInterior
 
 
 

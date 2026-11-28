@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -138,22 +139,80 @@ std::ostream &operator<<(std::ostream &os, const boundary_t boundary) {
   return os;
 }
 
+std::ostream &operator<<(std::ostream &os, const bc_pass_t bc_pass) {
+  switch (bc_pass) {
+  case bc_pass_t::all:
+    return os << "all";
+  case bc_pass_t::skip_interpatch_corners:
+    return os << "skip_interpatch_corners";
+  case bc_pass_t::interpatch_corners_only:
+    return os << "interpatch_corners_only";
+  default:
+    assert(0);
+  }
+  return os;
+}
+
 std::array<std::array<symmetry_t, dim>, 2> get_symmetries(const int patch) {
   // patch < 0 return symmetries without taking interpatch boundaries into
-  // account
+  // account.
+  //
+  // After BUGFIX_TODO.md step B7, NO caller passes a negative patch: the two
+  // that did -- `get_default_boundaries` and `get_group_boundaries` -- are
+  // exactly where the patch-agnostic answer became a stored outer BC on an
+  // interpatch face. The mode is left in place because it is a meaningful
+  // query (the domain's symmetries irrespective of the patch system), but
+  // routing a `boundary_t` decision through it again is the defect B7 removed.
   DECLARE_CCTK_PARAMETERS;
 
   std::array<std::array<bool, 3>, 2> is_interpatch{
       {{{false, false, false}}, {{false, false, false}}}};
-  if (patch >= 0 &&
-      CCTK_IsFunctionAliased("MultiPatch_GetBoundarySpecification2")) {
-    CCTK_INT is_interpatch_boundary[2 * dim];
-    const int ierr = MultiPatch_GetBoundarySpecification2(
-        patch, 2 * dim, is_interpatch_boundary);
-    assert(!ierr);
-    for (int f = 0; f < 2; ++f)
-      for (int d = 0; d < dim; ++d)
-        is_interpatch[f][d] = is_interpatch_boundary[2 * d + f];
+  if (patch >= 0) {
+    const bool have_boundary_spec =
+        CCTK_IsFunctionAliased("MultiPatch_GetBoundarySpecification2");
+
+    // A multipatch system (MultiPatch_GetSystemSpecification aliased) always
+    // provides MultiPatch_GetBoundarySpecification2 too. Both come from the
+    // same thorn. If the system alias is present but the boundary-spec alias
+    // is not, the aliasing is broken (e.g. a malformed interface.ccl), not
+    // that multipatch is inactive: silently treating every face as physical
+    // (is_interpatch=false) would open every outer face to donor stencils
+    // reading outer-BC ghosts into interpatch values (mp_noise_3 sec 11.4).
+    //
+    // The reason that has to be an error and not a warning is what makes it
+    // undetectable downstream: the silent fallback would desynchronise
+    // CarpetX's face classification from the interpolator's target set while
+    // leaving the INTERPOLATOR self-consistent. CapyrX would go on filling
+    // exactly the interpatch ghosts it believes in, CarpetX would go on
+    // applying an outer BC to the same cells, and every internal check on
+    // either side would pass. Since step B7 this map is also what decides
+    // whether a face carries a stored outer BC at all, so a wrong answer here
+    // is no longer merely a wrong stencil source.
+    //
+    // A genuine single-patch run has neither alias, which is the legitimate
+    // case this check must not break.
+    if (!have_boundary_spec &&
+        CCTK_IsFunctionAliased("MultiPatch_GetSystemSpecification")) {
+      CCTK_VERROR(
+          "get_symmetries: multipatch system is active "
+          "(MultiPatch_GetSystemSpecification is aliased) but "
+          "MultiPatch_GetBoundarySpecification2 is not. Refusing to "
+          "silently treat all boundaries of patch %d as physical-outer. "
+          "Check interface.ccl wiring.",
+          patch);
+    }
+
+    if (have_boundary_spec) {
+      CCTK_INT is_interpatch_boundary[2 * dim];
+      const int ierr = MultiPatch_GetBoundarySpecification2(
+          patch, 2 * dim, is_interpatch_boundary);
+      assert(!ierr);
+      for (int f = 0; f < 2; ++f) {
+        for (int d = 0; d < dim; ++d) {
+          is_interpatch[f][d] = is_interpatch_boundary[2 * d + f];
+        }
+      }
+    }
   }
   const std::array<std::array<bool, 3>, 2> is_periodic{{
       {{bool(periodic && periodic_x), bool(periodic && periodic_y),
@@ -183,15 +242,41 @@ std::array<std::array<symmetry_t, dim>, 2> get_symmetries(const int patch) {
   return symmetries;
 }
 
-std::array<std::array<boundary_t, dim>, 2> get_default_boundaries() {
+// The `patch` argument is what BUGFIX_TODO.md step B7 added, and it is the
+// whole of that step. This used to call `get_symmetries(-1)`, i.e. "the
+// symmetries with no patch in mind", which by construction reports NO
+// interpatch face -- so the globally configured `boundary_x`... was stored for
+// interpatch faces too and `groupdata.boundaries` lied about them. The boundary
+// dispatch suppresses the CONSEQUENCE (`boundaries_impl.hxx` maps an interpatch
+// face to none/none); this removes the CAUSE. Both are kept on purpose: the
+// suppression is defence in depth, and the corner predicate at the top of
+// `apply_on_face` is written to be correct either way (its `!ip &&`).
+//
+// An interpatch face gets `boundary_t::none`, NOT `boundary_t::symmetry_boundary`
+// -- which is what the `is_symmetry` arm below would otherwise hand it. The
+// always-on consistency checks in the boundary kernel
+// (`boundaries_impl.hxx:181`, `:284`, `:343`) treat `symmetry_t::interpatch`
+// together with `boundary_t::symmetry_boundary` as an internal inconsistency
+// and call `CCTK_VERROR`, so that spelling would abort every multipatch run at
+// its first boundary pass. `none` is also the honest value: nobody applies an outer
+// boundary condition on an interpatch face, `MultiPatch_Interpolate` owns those
+// ghosts.
+std::array<std::array<boundary_t, dim>, 2>
+get_default_boundaries(const int patch) {
   DECLARE_CCTK_PARAMETERS;
 
   const std::array<std::array<symmetry_t, dim>, 2> symmetries =
-      get_symmetries(-1);
-  std::array<std::array<bool, 3>, 2> is_symmetry;
+      get_symmetries(patch);
+  std::array<std::array<bool, 3>, 2> is_interpatch, is_symmetry;
   for (int f = 0; f < 2; ++f)
-    for (int d = 0; d < dim; ++d)
-      is_symmetry[f][d] = symmetries[f][d] != symmetry_t::none;
+    for (int d = 0; d < dim; ++d) {
+      is_interpatch[f][d] = symmetries[f][d] == symmetry_t::interpatch;
+      // "symmetry" here means periodic or reflection, i.e. the kinds that DO
+      // carry `boundary_t::symmetry_boundary`. Interpatch is kept separate
+      // because it carries `none`.
+      is_symmetry[f][d] =
+          symmetries[f][d] != symmetry_t::none && !is_interpatch[f][d];
+    }
 
   const std::array<std::array<bool, 3>, 2> is_dirichlet{{
       {{
@@ -241,17 +326,25 @@ std::array<std::array<boundary_t, dim>, 2> get_default_boundaries() {
           bool(CCTK_EQUALS(boundary_upper_z, "robin")),
       }},
   }};
+  // An interpatch face DISCARDS whatever the parameters configure for it, so it
+  // is exempt from the at-most-one rule: `boundary_x = "neumann"` together with
+  // an interpatch lower x face is a legal and completely ordinary configuration
+  // -- every multipatch par file in the tree is one -- and not a contradiction.
+  // On every other face at most one condition may apply, which is what this has
+  // always asserted.
   for (int f = 0; f < 2; ++f)
     for (int d = 0; d < dim; ++d)
-      assert(is_symmetry[f][d] + is_dirichlet[f][d] +
-                 is_linear_extrapolation[f][d] + is_neumann[f][d] +
-                 is_robin[f][d] <=
-             1);
+      assert(is_interpatch[f][d] ||
+             is_symmetry[f][d] + is_dirichlet[f][d] +
+                     is_linear_extrapolation[f][d] + is_neumann[f][d] +
+                     is_robin[f][d] <=
+                 1);
 
   std::array<std::array<boundary_t, dim>, 2> boundaries;
   for (int f = 0; f < 2; ++f)
     for (int d = 0; d < dim; ++d)
-      boundaries[f][d] = is_symmetry[f][d]    ? boundary_t::symmetry_boundary
+      boundaries[f][d] = is_interpatch[f][d] ? boundary_t::none
+                         : is_symmetry[f][d] ? boundary_t::symmetry_boundary
                          : is_dirichlet[f][d] ? boundary_t::dirichlet
                          : is_linear_extrapolation[f][d]
                              ? boundary_t::linear_extrapolation
@@ -262,18 +355,29 @@ std::array<std::array<boundary_t, dim>, 2> get_default_boundaries() {
   return boundaries;
 }
 
-std::array<std::array<boundary_t, dim>, 2> get_group_boundaries(const int gi) {
+// B7 threads `patch` in here as well, and the second use of it is not
+// cosmetic. `is_symmetry` below is the mask that makes the 24 per-group
+// `{dirichlet,linear_extrapolation,neumann,robin}_{,upper_}{x,y,z}_vars`
+// overrides skip a face ("we are never applying outer boundary conditions
+// there"). Interpatch faces have to be IN that mask: without them, a par file
+// that names an evolved group in e.g. `neumann_upper_z_vars` would put the
+// outer BC straight back onto its interpatch faces, one override at a time,
+// and this commit would be undone through the back door. So `is_symmetry` here
+// deliberately covers interpatch as well -- it is an override mask, not a
+// classification, and it is never used to pick a `boundary_t`.
+std::array<std::array<boundary_t, dim>, 2> get_group_boundaries(const int gi,
+                                                                const int patch) {
   DECLARE_CCTK_PARAMETERS;
 
   const std::array<std::array<symmetry_t, dim>, 2> symmetries =
-      get_symmetries(-1);
+      get_symmetries(patch);
   std::array<std::array<bool, 3>, 2> is_symmetry;
   for (int f = 0; f < 2; ++f)
     for (int d = 0; d < dim; ++d)
       is_symmetry[f][d] = symmetries[f][d] != symmetry_t::none;
 
   std::array<std::array<boundary_t, dim>, 2> boundaries =
-      get_default_boundaries();
+      get_default_boundaries(patch);
 
   const auto override_group_boundary = [&](const char *const var_set_string,
                                            const int dir, const int face,
@@ -699,7 +803,7 @@ GHExt::PatchData::PatchData(const int patch) : patch(patch) {
   {
     const std::array faces{"lower", "upper"};
     const std::array dirs{"x", "y", "z"};
-    const auto boundaries = get_default_boundaries();
+    const auto boundaries = get_default_boundaries(patch);
     std::ostringstream buf;
     buf << "\nSymmetries:";
     for (int f = 0; f < 2; ++f)
@@ -860,7 +964,7 @@ GHExt::PatchData::LevelData::GroupData::GroupData(
     if (geom.isPeriodic(d))
       assert(geom.Domain().length(d) >= nghostzones[d]);
 
-  boundaries = get_group_boundaries(gi);
+  boundaries = get_group_boundaries(gi, patch);
   parities = get_group_parities(gi);
   if (parities.empty()) {
     std::array<int, dim> parity;
@@ -965,7 +1069,7 @@ bool GHExt::PatchData::LevelData::GroupData::
 }
 
 void GHExt::PatchData::LevelData::GroupData::apply_boundary_conditions(
-    amrex::MultiFab &mfab) const {
+    amrex::MultiFab &mfab, const bc_pass_t bc_pass) const {
   DECLARE_CCTK_PARAMETERS;
 
   static Timer timer("apply_boundary_conditions");
@@ -985,14 +1089,185 @@ void GHExt::PatchData::LevelData::GroupData::apply_boundary_conditions(
 
   // Do not tile because the boundary boxes are likely already small
   const auto mfitinfo = amrex::MFItInfo().DisableDeviceSync();
+
+  /*
+   * BUGFIX_TODO.md step D3 (C10): the component-count guard, moved here out of
+   * `apply_on_face_symbcxyz`.
+   *
+   * WHY IT IS HERE.  `apply_on_face_symbcxyz` builds three
+   * `Arith::vect<CCTK_REAL, maxncomps>` tables on the stack and captures them
+   * by value into a `CCTK_DEVICE` kernel, so the bound is structural.  But that
+   * function runs inside the `#pragma omp parallel` below, and `CCTK_VERROR`
+   * there does not unwind the region: A7.2 measured the message repeating once
+   * per face and box, then `malloc(): invalid size`, then SIGSEGV.  This is the
+   * last point on the path that is still serial, still knows the group, the
+   * patch, the level and the pass, and can therefore stop cleanly.
+   *
+   * WHEN IT FIRES.  Only when the kernel would actually build those tables:
+   *
+   *   - at least one local box needs boundary conditions at all
+   *     (`!gdomain.contains(...)`, the same test the loop below makes), and
+   *   - at least one face contributes a condition that survives the dispatch in
+   *     `boundaries_impl.hxx`, i.e. does NOT map to `symmetry_t::none` /
+   *     `boundary_t::none`.
+   *
+   * The second predicate is a transcription of the three identical `if` heads
+   * in `apply_on_face_symbc{x,y,z}` and has to be kept in step with them; the
+   * `assert(ncomps <= maxncomps)` in the generic branch there is what catches
+   * it if it ever is not.  It is deliberately CONSERVATIVE with respect to
+   * geometry: a face may contribute a condition and still be reached with an
+   * empty region on this particular MultiFab, in which case this refuses a run
+   * the kernel would have survived.  That is the right way round -- a group
+   * wider than the tables has no business carrying a boundary condition, and
+   * the alternative is a silent stack overwrite in an optimized build.
+   *
+   * Getting the interpatch case wrong in either direction is the trap.  An
+   * interpatch face DISCARDS its configured condition -- unconditionally when
+   * `boundary == none`, and in the partitioned passes always (step B2(a)) --
+   * so `boundaries[f][d] != none` alone is NOT the predicate.
+   */
+  {
+    const int ncomps = mfab.nComp();
+    if (CCTK_BUILTIN_EXPECT(ncomps > maxncomps, false)) {
+      const auto &symm = ghext->patchdata.at(patch).symmetries;
+      bool have_condition = false;
+      for (int f = 0; f < 2; ++f) {
+        for (int d = 0; d < dim; ++d) {
+          const symmetry_t sym = symm[f][d];
+          const boundary_t bnd = boundaries[f][d];
+          const bool maps_to_none =
+              (sym == symmetry_t::none && bnd == boundary_t::none) ||
+              (sym == symmetry_t::interpatch &&
+               (bnd == boundary_t::none || bc_pass != bc_pass_t::all)) ||
+              sym == symmetry_t::periodic;
+          have_condition |= !maps_to_none;
+        }
+      }
+      bool have_boundary_box = false;
+      for (amrex::MFIter mfi(mfab, mfitinfo); mfi.isValid(); ++mfi)
+        if (!gdomain.contains(mfab[mfi].box())) {
+          have_boundary_box = true;
+          break;
+        }
+      if (have_condition && have_boundary_box) {
+        std::ostringstream passbuf;
+        passbuf << bc_pass;
+        CCTK_VERROR(
+            "apply_boundary_conditions: group \"%s\" has %d components on "
+            "patch %d level %d, but the boundary kernel's per-component tables "
+            "hold at most maxncomps=%d (CarpetX/src/boundaries.hxx). This "
+            "group carries a boundary or symmetry condition on at least one "
+            "face, and pass %s reaches a box that touches the domain "
+            "boundary, so those tables would be built and overrun. Refusing "
+            "here, before the OpenMP region, rather than corrupting the heap "
+            "inside it. Raise maxncomps, or arrange for this group not to have "
+            "outer boundary conditions applied to it.",
+            groupname.c_str(), ncomps, patch, level, maxncomps,
+            passbuf.str().c_str());
+      }
+    }
+  }
+
+  /*
+   * INSTRUMENT (BUGFIX_TODO.md R2 / B10), debug builds only, always on there.
+   *
+   * THE REPORT IS ONCE PER RUN, NOT "once per level/group" AS THIS COMMENT USED
+   * TO SAY.  The flag is one object for the whole process, so the face table is
+   * printed for whichever (group, patch, level) reaches
+   * `apply_boundary_conditions` first and for none after it -- six lines,
+   * total, per run.  That is worth having (those six lines are the
+   * symmetry/boundary table B2 and B7 both argue from), but a reader who
+   * believed the old sentence would read its silence as "later groups have no
+   * boundaries".
+   *
+   * THE CONSISTENCY CHECK IS NO LONGER ONCE PER RUN, AND THAT IS THE ONE
+   * BEHAVIOUR THIS BLOCK CHANGES.  It used to sit INSIDE the once-only flag, so
+   * a `symmetry=none` face carrying `boundary=symmetry_boundary` was detected
+   * only if it happened to be on the first group to reach here, and every other
+   * group went unchecked while the block called itself a consistency check.
+   * Its three always-on siblings in `boundaries_impl.hxx` do run for every
+   * group, but they test a DIFFERENT predicate (`interpatch` +
+   * `symmetry_boundary`), so they do not cover this one.  Hoisted out of the
+   * flag.
+   *
+   * IT CANNOT FIRE TODAY, AND THAT IS WHY HOISTING IT IS SAFE RATHER THAN BOLD.
+   * `boundary_t::symmetry_boundary` has exactly one producer,
+   * `get_default_boundaries` at :345, and the arm that assigns it is guarded by
+   * `is_symmetry[f][d]`, which is `symmetries[f][d] != none && !is_interpatch`.
+   * None of the 24 per-group `*_vars` overrides in `get_group_boundaries` can
+   * assign it either -- they name dirichlet, linear_extrapolation, neumann and
+   * robin.  So `symmetry == none && boundary == symmetry_boundary` is
+   * unreachable from the only two places that write `boundaries`.  If it ever
+   * fires, a third writer appeared and that is a finding, not a reason to put
+   * the check back inside the flag.
+   *
+   * `[N7]` withdrew the reason this block was first flagged: it is NOT inside
+   * `#pragma omp parallel` (that region starts below, at the `MFIter` loop).
+   * The real defect was that a non-atomic mutable static is written from a
+   * member function reachable from the sync's task closures.  Hence the
+   * `atomic` and the single `exchange`.
+   */
+#ifdef CCTK_DEBUG
+  {
+    static std::atomic<bool> reported_bc_config{false};
+    const bool report = !reported_bc_config.exchange(true);
+
+    const auto &symm = ghext->patchdata.at(patch).symmetries;
+
+    for (int f = 0; f < 2; ++f) {
+      for (int d = 0; d < dim; ++d) {
+        if (report) {
+#pragma omp critical
+          {
+            CCTK_VINFO(
+                "apply_boundary_conditions: group=%s, patch=%d, level=%d, "
+                "face[%d][%d], symmetry=%d, boundary=%d",
+                groupname.c_str(), patch, level, f, d,
+                static_cast<int>(symm[f][d]), static_cast<int>(boundaries[f][d]));
+          }
+        }
+
+        if (symm[f][d] == symmetry_t::none &&
+            boundaries[f][d] == boundary_t::symmetry_boundary) {
+#pragma omp critical
+          {
+            CCTK_VERROR(
+                "Group '%s' patch %d face[%d][%d] has symmetry_t::none but "
+                "boundary_t::symmetry_boundary, which is reserved for "
+                "non-none symmetry faces, This is an internal inconsistency.",
+                groupname.c_str(), patch, f, d);
+          }
+        }
+      }
+    }
+  }
+#endif // CCTK_DEBUG
+
+  // B2 instrument (R2 / B10): debug builds only, off unless
+  // `CARPETX_LOG_BC_PASS` is set. Counted per `apply_boundary_conditions`
+  // call, i.e. per (group, patch, level, time level, pass). `bc_pass_t::all`
+  // has nothing to census -- it skips nothing -- so it is not reset or
+  // reported, and the `all` code path stays free of this entirely.
+#ifdef CCTK_DEBUG
+  const bool do_census =
+      bc_pass_census_level() > 0 && bc_pass != bc_pass_t::all;
+  if (do_census)
+    bc_pass_census_reset();
+#endif
+
 #pragma omp parallel
   for (amrex::MFIter mfi(mfab, mfitinfo); mfi.isValid(); ++mfi) {
     amrex::FArrayBox &dest = mfab[mfi];
     // If there are cells not in the valid + periodic grown box, then
     // we need to fill them here
     if (!gdomain.contains(dest.box()))
-      BoundaryCondition(*this, dest).apply();
+      BoundaryCondition(*this, dest, bc_pass).apply();
   }
+
+#ifdef CCTK_DEBUG
+  if (do_census)
+    bc_pass_census_report(groupname, patch, level, bc_pass);
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1881,6 +2156,141 @@ extern "C" int CarpetX_Startup() {
   assert(!iret && "CCTK_InterpRegisterOpLocalUniform failed");
 
   return 0;
+}
+
+// Refuse parameter combinations this driver cannot honour.
+//
+// MESH REFINEMENT ON A PATCH SYSTEM WITH MORE THAN ONE PATCH IS NO LONGER
+// REFUSED HERE.  It used to be: `num_patches() > 1 && max_num_levels > 1` was
+// declined at PARAMCHECK, with no escape hatch, because the regrid path was
+// only partially implemented for a patch system and no rig had exercised it.
+// That refusal is gone, and two named contracts stand in its place:
+//
+//   C-AMR   (`src/fillpatch.cxx`)   every box of a coarse temporary must lie
+//                                   inside the coarse patch domain in every
+//                                   direction whose face is interpatch,
+//                                   because nothing writes an interpatch face
+//                                   of a coarse temporary and the
+//                                   prolongation reads it.
+//   C-AMR2  (`src/interpolate.cxx`) no interpatch ghost point may be answered
+//                                   from a `level > 0` box, because that
+//                                   makes a seam value change donor mid-run.
+//
+// WHY THE CHECKS ARE NOT HERE.  Neither predicate exists at PARAMCHECK.  C-AMR
+// needs the box array of a coarse temporary, which is built per fill from the
+// tag set, the blocking factor and AMReX's clustering; C-AMR2 needs the
+// particle distribution after `Redistribute`.  Both are therefore evaluated at
+// the site that would violate them, before it does, and both name the
+// violation and the parameter that moves it.  `multipatch_amr_contract`
+// downgrades either one to a warning, for diagnosing a violation rather than
+// running with one.
+//
+// WHAT THAT DOES AND DOES NOT BUY.  The narrow claim is exactly the two
+// contracts and nothing else: multipatch mesh refinement is not "supported",
+// it is admitted where the contracts hold and refused BY NAME where they do
+// not.  The hole itself -- that nobody writes the interpatch faces of a coarse
+// temporary -- is not fixed, only made unreachable.  What the guards do buy
+// over the old refusal is the thing that refusal could not: a C-AMR violation
+// is otherwise SILENT in the optimized build, because the only detector on
+// that path is an `isfinite` assert compiled out unless `CCTK_DEBUG` is set.
+//
+// The two remaining single-patch notes below are unchanged.  A
+// `patch_system = "Cartesian"` run is ONE patch with six physical outer faces
+// and no interpatch face anywhere; it runs mesh refinement today, it is a
+// positive control for the regrid path, and neither contract can fire on it --
+// which is why both predicates are the patch's own symmetry table and never
+// `CCTK_IsFunctionAliased("MultiPatch_Interpolate")`, which such a run also
+// satisfies.
+extern "C" void CarpetX_ParamCheck(CCTK_ARGUMENTS) {
+  DECLARE_CCTK_ARGUMENTS;
+  DECLARE_CCTK_PARAMETERS;
+
+  // `ghext->patchdata` is populated by `InitGH`, which runs from
+  // `CCTKi_InitGHExtensions` -- before the PARAMCHECK traverse and before any
+  // level exists.  So the patch count is available here and the grid is not.
+  // The grid is exactly what both contracts above need, which is why neither
+  // of them is checked in this function.
+  const int num_patches = ghext->num_patches();
+
+  /*
+   * BUGFIX_TODO.md step D1 (C12): `robin` AND `linear_extrapolation` on two
+   * DIFFERENT directions of one face is refused.
+   *
+   * The two conditions meet in an edge or corner ghost, and there they do not
+   * compose.  `apply_on_face_symbcxyz` applies every direction's condition to
+   * the same cell in one pass: `robin` rescales the anchor value by a ratio of
+   * radii, and `linear_extrapolation` then wants a one-sided DERIVATIVE OF THE
+   * FIELD at that anchor.  A difference of robin-rescaled values is not that
+   * derivative -- the two are not even the same quantity -- so whatever the
+   * kernel returns in such a cell is arbitrary rather than merely inaccurate.
+   * There is no reading of "linear extrapolation of a 1/r-rescaled value"
+   * that makes it the right answer, so this is refused rather than defined.
+   *
+   * The kernel is written so that it does not DEPEND on this guard (it reads
+   * the raw anchor, `var(src)`, for its gradient).  The guard is here because
+   * a configuration whose answer nobody can state should not run, not because
+   * the arithmetic would otherwise be unsafe.
+   *
+   * The predicate is per GROUP and per PATCH, and it has to be: 24 per-group
+   * `{dirichlet,linear_extrapolation,neumann,robin}_{,upper_}{x,y,z}_vars`
+   * overrides can produce the pair on one group while the six global
+   * `boundary_*` keywords show nothing, and an interpatch face DISCARDS its
+   * configured condition, so the same parameters are legal on one patch and
+   * not on another.  `get_group_boundaries` is the one function that knows all
+   * of that, so it is what this asks.
+   *
+   * Same direction, both conditions, is a different thing and is already an
+   * assert inside `get_default_boundaries`: at most one condition per face.
+   *
+   * No par file in this tree configures `CarpetX::boundary_* = "robin"` at
+   * all, so this refuses nothing that runs today.
+   */
+  {
+    const char *const dirnames[dim] = {"x", "y", "z"};
+    const char *const facenames[2] = {"lower", "upper"};
+    const int numgroups = CCTK_NumGroups();
+    for (int patch = 0; patch < num_patches; ++patch) {
+      for (int gi = 0; gi < numgroups; ++gi) {
+        if (CCTK_GroupTypeI(gi) != CCTK_GF)
+          continue;
+        if (CCTK_GroupDimI(gi) != dim)
+          continue;
+        const std::array<std::array<boundary_t, dim>, 2> boundaries =
+            get_group_boundaries(gi, patch);
+        // Find one robin direction and one linear_extrapolation direction.
+        // They cannot be the same direction (see above), so any hit here is a
+        // pair that meets in an edge or corner.
+        int robin_d = -1, robin_f = -1, linex_d = -1, linex_f = -1;
+        for (int f = 0; f < 2; ++f)
+          for (int d = 0; d < dim; ++d) {
+            if (boundaries[f][d] == boundary_t::robin && robin_d < 0)
+              robin_d = d, robin_f = f;
+            if (boundaries[f][d] == boundary_t::linear_extrapolation &&
+                linex_d < 0)
+              linex_d = d, linex_f = f;
+          }
+        if (robin_d >= 0 && linex_d >= 0) {
+          assert(robin_d != linex_d);
+          const char *const groupname = CCTK_FullGroupName(gi);
+          CCTK_VERROR(
+              "CarpetX_ParamCheck: group \"%s\" is configured with "
+              "boundary_t::robin on the %s %s face and "
+              "boundary_t::linear_extrapolation on the %s %s face of patch "
+              "%d. The two meet in the edge and corner ghost zones shared by "
+              "those faces, where the boundary kernel applies both conditions "
+              "to the same cell in one pass: robin rescales the value by a "
+              "ratio of radii and linear extrapolation then differences it to "
+              "get a gradient, which is not a gradient of the field. There is "
+              "no defined answer for such a cell, so this combination is "
+              "refused rather than computed. Use the same condition in both "
+              "directions, or move one of them to a direction that does not "
+              "share a face with the other.",
+              groupname, facenames[robin_f], dirnames[robin_d],
+              facenames[linex_f], dirnames[linex_d], patch);
+        }
+      }
+    }
+  }
 }
 
 // Set up GH extension

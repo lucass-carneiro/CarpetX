@@ -42,8 +42,37 @@ private:
   using ParticleTile = Container::ParticleTileType;
 
   const int npoints{0};
+  // C-AMR2: set by the caller when these points are interpatch ghosts.
+  const bool require_level0_donors{false};
   std::vector<bool> symmetry_reflected_z;
   std::vector<Container> containers{}; // [patch]
+
+  // C2-1 (interp_speed_cpu.md step 14): the send layout, built once by the
+  // constructor.  It depends on the grid and the query points only, never on
+  // `interpolation_order` or `interpolation_kernel` (both steerable), and it
+  // holds indices, never pointers: CycleTimelevels rotates the fabs every step.
+  // The unit is a record (one query point), not a double, because `nvars`
+  // varies from call to call.
+  struct LayoutTile {
+    int patch, level, index, local_tile, np;
+  };
+  // The grid the layout was built on, compared by content on every call
+  std::vector<std::vector<amrex::BoxArray> > layout_boxarrays; // [patch][level]
+  std::vector<std::vector<amrex::DistributionMapping> >
+      layout_dmaps; // [patch][level]
+  // The non-empty tiles, in the order `Interpolate` visits them
+  std::vector<LayoutTile> layout_tiles;
+  // The record each particle is sent as, counted from the start of the send
+  // buffer: [particle, in visit order]
+  std::vector<int> send_slots;
+  // Records sent to and received from each process: [proc]
+  std::vector<int> send_counts, send_displs, recv_counts, recv_displs;
+  // The source index of each record received, in arrival order: [npoints]
+  std::vector<int> arrival_ids;
+
+  // Reuse storage across calls with the same record size.
+  // Mutable because Interpolate is const; callers must use a setup serially.
+  mutable std::vector<CCTK_REAL> sendbuf;
 
 public:
 
@@ -82,12 +111,21 @@ public:
    *                 frame.
    * @param globalsz z-coordinates of the interpolation points in the global
    *                 frame.
+   * @param require_level0_donors  true when these query points are the
+   *                 interpatch ghost points of a patch boundary. Such a point
+   *                 must be answered from a `level > 0` box by nobody -- see
+   *                 the C-AMR2 block in `interpolate.cxx` for what that means
+   *                 and for why the caller declares it instead of the driver
+   *                 inferring it. The default is `false` because a
+   *                 `level > 0` answer is correct, and usually the point, for
+   *                 every other caller.
    */
   InterpolationSetup(CCTK_ATTRIBUTE_UNUSED const cGH *restrict const cctkGH,
                      const CCTK_INT npoints,
                      const CCTK_REAL *restrict const globalsx,
                      const CCTK_REAL *restrict const globalsy,
-                     const CCTK_REAL *restrict const globalsz);
+                     const CCTK_REAL *restrict const globalsz,
+                     const bool require_level0_donors = false);
 
   /*
    * Interpolate performs the actual grid interpolation given a
@@ -117,7 +155,18 @@ public:
    *
    * When bbox[f][d] is false, the box face is interior to the patch, between
    * AMReX boxes. In this case AMReX fill-patch operations guarantee these ghost
-   * zones are valid.
+   * zones are valid, so anchoring there is allowed unconditionally and
+   * allowed_boundaries is not consulted.
+   *
+   * That guarantee holds only once AMReX's own fill-patch pass has run for the
+   * current sync. Every caller now satisfies that: BUGFIX_TODO.md step B3
+   * deleted the one that did not -- SyncGroupsByDirI's bootstrap
+   * MultiPatch_Interpolate, which ran before tasks1/2/3 -- and with it the
+   * force_conservative_intrapatch escape hatch (mp_corners_9.md) that let a
+   * caller ask for bbox==false faces to honour allowed_boundaries anyway. If a
+   * caller invoked before the fill-patch pass is ever reintroduced, it needs
+   * that escape hatch back, not a `false` in allowed_boundaries, which this
+   * function would silently discard for such a face.
    */
   void Interpolate(CCTK_ATTRIBUTE_UNUSED const cGH *restrict const cctkGH,
                    const CCTK_INT nvars, const CCTK_INT *restrict const varinds,
@@ -125,6 +174,32 @@ public:
                    const std::vector<Arith::vect<Arith::vect<bool, 3>, 2> >
                        &allowed_boundaries, //  [patch][face][direction]
                    const CCTK_POINTER resultptrs_) const;
+
+private:
+  /*
+   * C-AMR2. When `require_level0_donors` is set, refuse before interpolating
+   * anything if any of this process's query points has been redistributed onto
+   * a `level > 0` box. See the block above its definition in
+   * `interpolate.cxx`; it is a no-op for every other caller.
+   */
+  void RefuseAboveLevel0Donors(const CCTK_INT nvars,
+                               const CCTK_INT *restrict const varinds) const;
+
+  /*
+   * C2-1.  Walk the tiles exactly as `Interpolate` does, record them and the
+   * grid they belong to, give each particle its record in the send buffer, and
+   * exchange the source ids once, so that every receiver knows the order in
+   * which its records arrive.  Collective.
+   */
+  void BuildLayout();
+
+  /*
+   * C2-1.  Refuse unless the grid is, by content, the one the layout was built
+   * on.  `Interpolate` pairs each particle tile with `mfab->array(pti)`, which
+   * selects a fab by local index only, so on any other grid it would read the
+   * wrong box without an error.
+   */
+  void RefuseChangedGrid() const;
 };
 
 // a dummy routine for now
