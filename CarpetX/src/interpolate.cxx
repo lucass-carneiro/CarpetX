@@ -48,6 +48,75 @@ template <typename T> struct result_sink {
   T &at(const int n, const int v) const { return point(n)[v * var_stride]; }
 };
 
+template <typename T> struct stencil_anchor {
+  vect<int, dim> i;
+  vect<T, dim> di;
+  bool is_allowed;
+};
+
+// The leftmost stencil point for the query point x. The allowed anchor range
+// is [i0_allowed, i1_allowed).
+template <typename T, int order>
+CCTK_ATTRIBUTE_ALWAYS_INLINE inline stencil_anchor<T>
+find_anchor(const vect<T, dim> &x, const vect<T, dim> &x0,
+            const vect<T, dim> &dx, const vect<int, dim> &lsh,
+            const vect<int, dim> &i0_allowed,
+            const vect<int, dim> &i1_allowed) {
+  using std::pow;
+  constexpr T eps = pow(std::numeric_limits<T>::epsilon(), T(3) / 4);
+
+  const auto qi = (x - x0) / dx;
+  const auto lrint1 = [](auto a) {
+    using std::lrint;
+    return int(lrint(a));
+  };
+  auto i = fmap(lrint1, qi - order / T(2));
+  auto di = qi - i;
+  // Consistency check
+  assert(all(i >= 0 && i + order < lsh));
+
+  // Push point away from boundaries if they are just a little outside
+  for (int d = 0; d < dim; ++d) {
+    if (i[d] + order / 2 < i0_allowed[d] &&
+        di[d] - order / T(2) >= +T(0.5) - eps) {
+      i[d] += 1;
+      di[d] -= 1;
+    }
+    if (i[d] >= i1_allowed[d] && di[d] - order / T(2) <= -T(0.5) + eps) {
+      i[d] -= 1;
+      di[d] += 1;
+    }
+  }
+
+  // Avoid points on boundaries
+  const bool is_allowed = all(i >= i0_allowed && i < i1_allowed);
+  return {i, di, is_allowed};
+}
+
+template <typename T, int order, typename Particles>
+void refuse_anchor(const Particles &particles, const int n, const int num_bad,
+                   const int patch, const vect<T, dim> &x0,
+                   const vect<T, dim> &dx, const vect<int, dim> &lsh,
+                   const vect<int, dim> &i0_allowed,
+                   const vect<int, dim> &i1_allowed) {
+  const vect<T, dim> x{particles[n].rdata(0), particles[n].rdata(1),
+                       particles[n].rdata(2)};
+  const auto i =
+      find_anchor<T, order>(x, x0, dx, lsh, i0_allowed, i1_allowed).i;
+  CCTK_VERROR("Interpolation anchor is not allowed, as it lies outside "
+              "of the interior region: "
+              "patch = %d "
+              "n = %d "
+              "i = (%d, %d, %d) "
+              "i0_allowed = (%d, %d, %d) "
+              "i1_allowed = (%d, %d, %d) "
+              "x = (%f, %f, %f). "
+              "This is the first of %d refused points on this tile.",
+              patch, n, i[0], i[1], i[2], i0_allowed[0], i0_allowed[1],
+              i0_allowed[2], i1_allowed[0], i1_allowed[1], i1_allowed[2], x[0],
+              x[1], x[2], num_bad);
+}
+
 // Interpolate a grid function at one point, dimensionally recursive
 template <typename T, int order, int centering> struct interpolator {
   static constexpr vect<bool, dim> indextype{(centering & 0b100) != 0,
@@ -294,39 +363,22 @@ template <typename T, int order, int centering> struct interpolator {
 
     const int np = int(particles.size());
 
-#pragma omp parallel for simd
+    // A thread must not abort from inside the loop: concurrent aborts crash
+    // MPI, so the first refused point is reported once afterwards.
+    int first_bad = np;
+    int num_bad = 0;
+#pragma omp parallel for simd reduction(min : first_bad) reduction(+ : num_bad)
     for (int n = 0; n < np; ++n) {
       const vect<T, dim> x{particles[n].rdata(0), particles[n].rdata(1),
                            particles[n].rdata(2)};
       // // Ensure the point is inside the domain
       // assert(all(x >= x0_allowed && x <= x1_allowed));
 
-      // Find stencil anchor (i.e. the leftmost stencil point)
-      const auto qi = (x - x0) / dx;
-      const auto lrint1 = [](auto a) {
-        using std::lrint;
-        return int(lrint(a));
-      };
-      auto i = fmap(lrint1, qi - order / T(2));
-      auto di = qi - i;
-      // Consistency check
-      assert(all(i >= 0 && i + order < grid.lsh));
-
-      // Push point away from boundaries if they are just a little outside
-      for (int d = 0; d < dim; ++d) {
-        if (i[d] + order / 2 < i0_allowed[d] &&
-            di[d] - order / T(2) >= +T(0.5) - eps()) {
-          i[d] += 1;
-          di[d] -= 1;
-        }
-        if (i[d] >= i1_allowed[d] && di[d] - order / T(2) <= -T(0.5) + eps()) {
-          i[d] -= 1;
-          di[d] += 1;
-        }
-      }
-
-      // Avoid points on boundaries
-      const bool is_allowed = all(i >= i0_allowed && i < i1_allowed);
+      const auto anchor =
+          find_anchor<T, order>(x, x0, dx, grid.lsh, i0_allowed, i1_allowed);
+      const auto &i = anchor.i;
+      const auto &di = anchor.di;
+      const bool is_allowed = anchor.is_allowed;
 
 #ifdef CCTK_DEBUG
       // mp_slave_2.md §4 instrumentation: log the donor (patch, anchor index)
@@ -418,24 +470,19 @@ template <typename T, int order, int centering> struct interpolator {
 #endif
 
       if (!is_allowed) {
-        CCTK_VERROR("Interpolation anchor is not allowed, as it lies outside "
-                    "of the interior region: "
-                    "patch = %d "
-                    "n = %d "
-                    "i = (%d, %d, %d) "
-                    "i0_allowed = (%d, %d, %d) "
-                    "i1_allowed = (%d, %d, %d) "
-                    "x = (%f, %f, %f).",
-                    grid.patch, n, i[0], i[1], i[2], i0_allowed[0],
-                    i0_allowed[1], i0_allowed[2], i1_allowed[0], i1_allowed[1],
-                    i1_allowed[2], x[0], x[1], x[2]);
+        first_bad = std::min(first_bad, n);
+        ++num_bad;
+        continue;
       }
 
-      assert(is_allowed);
-
-      const T res = !is_allowed ? -2 : interpolate<dim - 1>(i, di);
+      const T res = interpolate<dim - 1>(i, di);
 
       out.at(n, v) = res;
+    }
+
+    if (num_bad > 0) {
+      refuse_anchor<T, order>(particles, first_bad, num_bad, grid.patch, x0, dx,
+                              grid.lsh, i0_allowed, i1_allowed);
     }
   }
 };
@@ -448,7 +495,7 @@ template <typename T, int order, int centering> struct interpolator {
 //
 // BITWISE IDENTITY WITH `interpolator` IS THE CONTRACT, and it rests on doing
 // the same floating-point operations in the same order:
-//   - the anchor block is `interpolator::interpolate3d`'s, copied verbatim;
+//   - both kernels take the stencil anchor from `find_anchor`;
 //   - each weight is the `derivs == 0` expression of `interpolator::interpolate`
 //     for that order, copied verbatim and evaluated with the same `x`;
 //   - the sums are nested the way the recursion nests them (x innermost, then
@@ -461,7 +508,7 @@ template <typename T, int order, int centering> struct interpolator {
 // every value instead of assuming it.
 //
 // The failure behaviour is the legacy kernel's: the same live `assert` on the
-// anchor range, the same `CCTK_VERROR` on `!is_allowed`, and in `CCTK_DEBUG`
+// anchor range, the same `refuse_anchor` after the loop, and in `CCTK_DEBUG`
 // builds the same `contains`/`isfinite` checks on every stencil read and one
 // `DONOR` line per point and variable with the same fields.  Only the ORDER of
 // the `DONOR` lines differs (point-major instead of variable-major).
@@ -547,11 +594,6 @@ template <typename T, int order> struct fused_interpolator {
   const std::vector<amrex::Array4<const T> > &arrays;
   const vect<vect<bool, dim>, 2> allowed_boundaries;
 
-  static constexpr T eps() {
-    using std::pow;
-    return pow(std::numeric_limits<T>::epsilon(), T(3) / 4);
-  }
-
 #ifdef CCTK_DEBUG
   // One stencil read, with the legacy base case's debug checks.  (The
   // optimised build reads `base[off]` directly.)
@@ -615,39 +657,18 @@ template <typename T, int order> struct fused_interpolator {
     const int np = int(particles.size());
     const std::ptrdiff_t var_stride = out.var_stride;
 
-#pragma omp parallel for
+    int first_bad = np;
+    int num_bad = 0;
+#pragma omp parallel for reduction(min : first_bad) reduction(+ : num_bad)
     for (int n = 0; n < np; ++n) {
-      // BEGIN copied verbatim from interpolator::interpolate3d
       const vect<T, dim> x{particles[n].rdata(0), particles[n].rdata(1),
                            particles[n].rdata(2)};
 
-      // Find stencil anchor (i.e. the leftmost stencil point)
-      const auto qi = (x - x0) / dx;
-      const auto lrint1 = [](auto a) {
-        using std::lrint;
-        return int(lrint(a));
-      };
-      auto i = fmap(lrint1, qi - order / T(2));
-      auto di = qi - i;
-      // Consistency check
-      assert(all(i >= 0 && i + order < grid.lsh));
-
-      // Push point away from boundaries if they are just a little outside
-      for (int d = 0; d < dim; ++d) {
-        if (i[d] + order / 2 < i0_allowed[d] &&
-            di[d] - order / T(2) >= +T(0.5) - eps()) {
-          i[d] += 1;
-          di[d] -= 1;
-        }
-        if (i[d] >= i1_allowed[d] && di[d] - order / T(2) <= -T(0.5) + eps()) {
-          i[d] -= 1;
-          di[d] += 1;
-        }
-      }
-
-      // Avoid points on boundaries
-      const bool is_allowed = all(i >= i0_allowed && i < i1_allowed);
-      // END copied verbatim
+      const auto anchor =
+          find_anchor<T, order>(x, x0, dx, grid.lsh, i0_allowed, i1_allowed);
+      const auto &i = anchor.i;
+      const auto &di = anchor.di;
+      const bool is_allowed = anchor.is_allowed;
 
 #ifdef CCTK_DEBUG
       // The legacy kernel's `DONOR` line (see there for what each field means
@@ -686,20 +707,10 @@ template <typename T, int order> struct fused_interpolator {
 #endif
 
       if (!is_allowed) {
-        CCTK_VERROR("Interpolation anchor is not allowed, as it lies outside "
-                    "of the interior region: "
-                    "patch = %d "
-                    "n = %d "
-                    "i = (%d, %d, %d) "
-                    "i0_allowed = (%d, %d, %d) "
-                    "i1_allowed = (%d, %d, %d) "
-                    "x = (%f, %f, %f).",
-                    grid.patch, n, i[0], i[1], i[2], i0_allowed[0],
-                    i0_allowed[1], i0_allowed[2], i1_allowed[0], i1_allowed[1],
-                    i1_allowed[2], x[0], x[1], x[2]);
+        first_bad = std::min(first_bad, n);
+        ++num_bad;
+        continue;
       }
-
-      assert(is_allowed);
 
       // The recursion's `x = di[dir] - order / T(2)`, once per direction.
       T wx[order + 1], wy[order + 1], wz[order + 1];
@@ -739,6 +750,11 @@ template <typename T, int order> struct fused_interpolator {
         }
         res[v * var_stride] = zsum;
       }
+    }
+
+    if (num_bad > 0) {
+      refuse_anchor<T, order>(particles, first_bad, num_bad, grid.patch, x0, dx,
+                              grid.lsh, i0_allowed, i1_allowed);
     }
   }
 };
