@@ -63,7 +63,7 @@ find_anchor(const vect<T, dim> &x, const vect<T, dim> &x0,
             const vect<int, dim> &i0_allowed,
             const vect<int, dim> &i1_allowed) {
   using std::pow;
-  constexpr T eps = pow(std::numeric_limits<T>::epsilon(), T(3) / 4);
+  const T eps = pow(std::numeric_limits<T>::epsilon(), T(3) / 4);
 
   const auto qi = (x - x0) / dx;
   const auto lrint1 = [](auto a) {
