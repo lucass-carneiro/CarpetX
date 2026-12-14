@@ -2090,6 +2090,7 @@ int Initialise(tFleshConfig *config) {
           patchdata.amrcore->level_modified.resize(old_numlevels, false);
           const CCTK_REAL time = 0; // dummy time
           patchdata.amrcore->regrid(0, time);
+          check_proper_nesting(patchdata);
 
           const int new_numlevels = patchdata.amrcore->finestLevel() + 1;
           const int max_numlevels = patchdata.amrcore->maxLevel() + 1;
@@ -2513,6 +2514,7 @@ int Evolve(tFleshConfig *config) {
         patchdata.amrcore->SetMaxGridSize(max_grid_sizes_vec);
 
         patchdata.amrcore->regrid(0, time);
+        check_proper_nesting(patchdata);
 
         const int new_numlevels = patchdata.amrcore->finestLevel() + 1;
         const int max_numlevels = patchdata.amrcore->maxLevel() + 1;

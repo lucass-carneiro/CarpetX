@@ -289,8 +289,7 @@ void check_camr_contract(
       "count a multiple of blocking_factor in every direction, which AMReX "
       "checks separately. (AMReX's error-buffer width is amr.n_error_buf and "
       "is NOT a CarpetX parameter; it is reachable only through "
-      "CarpetX::amrex_parameters, whose first element is currently discarded "
-      "by amrex::Initialize.) CarpetX::multipatch_amr_contract = \"warn\" "
+      "CarpetX::amrex_parameters.) CarpetX::multipatch_amr_contract = \"warn\" "
       "downgrades this to a warning, for diagnosis only: the prolongation then "
       "reads NaN. The counts above are this process's.",
       sitename, groupname, patch, clevel, fine_level, bind_box, nboxes,

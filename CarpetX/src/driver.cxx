@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -743,6 +744,185 @@ get_interpolator(const GHExt::PatchData::LevelData::GroupData &groupdata) {
 
   return get_interpolator(group_prolongation_type, group_prolongation_order,
                           group_indextype);
+}
+
+namespace {
+
+// What decides which coarse points the prolongation into a level reads. Groups
+// that agree on all three need the same nesting.
+struct nesting_shape_t {
+  std::array<int, dim> indextype;
+  std::array<int, dim> nghostzones;
+  amrex::Interpolater *interpolator;
+  int groupindex;
+};
+
+std::vector<nesting_shape_t> get_nesting_shapes() {
+  std::vector<nesting_shape_t> shapes;
+  const int numgroups = CCTK_NumGroups();
+  for (int gi = 0; gi < numgroups; ++gi) {
+    if (CCTK_GroupTypeI(gi) != CCTK_GF) {
+      continue;
+    }
+    const std::array<int, dim> indextype = get_group_indextype(gi);
+    const nesting_shape_t shape{
+        indextype, get_group_nghostzones(gi),
+        get_interpolator(get_group_prolongation_type(gi),
+                         get_group_prolongation_order(gi), indextype),
+        gi};
+    const bool known = std::any_of(
+        shapes.begin(), shapes.end(), [&](const nesting_shape_t &other) {
+          return other.indextype == shape.indextype &&
+                 other.nghostzones == shape.nghostzones &&
+                 other.interpolator == shape.interpolator;
+        });
+    if (!known) {
+      shapes.push_back(shape);
+    }
+  }
+  return shapes;
+}
+
+amrex::IndexType get_amrex_indextype(const std::array<int, dim> &indextype) {
+  return amrex::IndexType(
+      indextype[0] ? amrex::IndexType::CELL : amrex::IndexType::NODE,
+      indextype[1] ? amrex::IndexType::CELL : amrex::IndexType::NODE,
+      indextype[2] ? amrex::IndexType::CELL : amrex::IndexType::NODE);
+}
+
+amrex::IntVect get_nghosts(const nesting_shape_t &shape) {
+  return amrex::IntVect(shape.nghostzones[0], shape.nghostzones[1],
+                        shape.nghostzones[2]);
+}
+
+// Number of coarse cells by which the coarse points that the prolongation into
+// a fine box and its ghost zones reads extend beyond the coarsened fine box
+int get_required_nesting(const nesting_shape_t &shape) {
+  const amrex::Box fine =
+      amrex::convert(amrex::Box(amrex::IntVect(0), amrex::IntVect(15)),
+                     get_amrex_indextype(shape.indextype));
+  const amrex::Box coarsened = amrex::coarsen(fine, 2);
+  const amrex::Box crse =
+      shape.interpolator->CoarseBox(amrex::grow(fine, get_nghosts(shape)), 2);
+  int nesting = 0;
+  for (int d = 0; d < dim; ++d) {
+    nesting = std::max({nesting, coarsened.smallEnd(d) - crse.smallEnd(d),
+                        crse.bigEnd(d) - coarsened.bigEnd(d)});
+  }
+  return nesting;
+}
+
+} // namespace
+
+void check_proper_nesting(const GHExt::PatchData &patchdata) {
+  DECLARE_CCTK_PARAMETERS;
+
+  static const std::vector<nesting_shape_t> shapes = get_nesting_shapes();
+
+  const CactusAmrCore &amrcore = *patchdata.amrcore;
+  const int myproc = amrex::ParallelDescriptor::MyProc();
+
+  for (int level = 1; level <= amrcore.finestLevel(); ++level) {
+    const amrex::Geometry &fgeom = amrcore.Geom(level);
+    const amrex::Geometry &cgeom = amrcore.Geom(level - 1);
+    const amrex::DistributionMapping &dm = amrcore.DistributionMap(level);
+    const std::vector<amrex::IntVect> shifts =
+        cgeom.periodicity().shiftIntVect();
+
+    for (const nesting_shape_t &shape : shapes) {
+      const amrex::IndexType ixtype = get_amrex_indextype(shape.indextype);
+      const amrex::IntVect nghosts = get_nghosts(shape);
+      const amrex::BoxArray fba =
+          amrex::convert(amrcore.boxArray(level), ixtype);
+      const amrex::BoxArray cba =
+          amrex::convert(amrcore.boxArray(level - 1), ixtype);
+
+      // The same coarse region that `FillPatch_NewLevel` copies from the
+      // coarse level; it contains the one that `FillPatch_ProlongateGhosts`
+      // copies.
+      amrex::Box fdomain_g = amrex::convert(fgeom.Domain(), ixtype);
+      // Coarse points outside the domain are filled by boundary conditions,
+      // or across periodic boundaries by the shifts below.
+      amrex::Box cdomain = amrex::convert(cgeom.Domain(), ixtype);
+      for (int d = 0; d < dim; ++d) {
+        if (fgeom.isPeriodic(d)) {
+          fdomain_g.grow(d, nghosts[d]);
+        }
+        if (cgeom.isPeriodic(d)) {
+          cdomain.grow(d, cgeom.Domain().length(d));
+        }
+      }
+
+      for (int i = 0; i < fba.size(); ++i) {
+        if (dm[i] != myproc) {
+          continue;
+        }
+        const amrex::Box fbox = amrex::grow(fba[i], nghosts) & fdomain_g;
+        const amrex::Box cbox =
+            shape.interpolator->BoxCoarsener(amrex::IntVect(2)).doit(fbox) &
+            cdomain;
+        if (!cbox.ok()) {
+          continue;
+        }
+
+        amrex::BoxList uncovered = cba.complementIn(cbox);
+        for (const amrex::IntVect &shift : shifts) {
+          if (shift == amrex::IntVect(0) || uncovered.isEmpty()) {
+            continue;
+          }
+          amrex::BoxList remaining(ixtype);
+          for (const amrex::Box &box : uncovered) {
+            for (const amrex::Box &left :
+                 cba.complementIn(amrex::shift(box, -shift))) {
+              remaining.push_back(amrex::shift(left, shift));
+            }
+          }
+          uncovered = std::move(remaining);
+        }
+        if (uncovered.isEmpty()) {
+          continue;
+        }
+
+        const amrex::Box &first = uncovered.front();
+        long long npoints = 0;
+        for (const amrex::Box &box : uncovered) {
+          npoints += box.numPts();
+        }
+        const int required = get_required_nesting(shape);
+        const char *const groupname = CCTK_FullGroupName(shape.groupindex);
+        char remedy[600];
+        if (ensure_proper_nesting) {
+          std::snprintf(
+              remedy, sizeof remedy,
+              "CarpetX::ensure_proper_nesting = yes asked AMReX for at "
+              "least %d coarse cells through amr.n_proper; an amr.n_proper in "
+              "CarpetX::amrex_parameters overrides that request.",
+              required);
+        } else {
+          std::snprintf(
+              remedy, sizeof remedy,
+              "Set CarpetX::ensure_proper_nesting = yes to have AMReX enlarge "
+              "the coarser levels, or keep the boundaries of successive "
+              "refined regions at least %d coarse cells apart (for BoxInBox, "
+              "through BoxInBox::radius_*).",
+              required);
+        }
+        CCTK_VERROR(
+            "Patch %d, level %d is not properly nested in level %d. "
+            "Prolongating group %s into box %d "
+            "[%d:%d,%d:%d,%d:%d] of level %d and its ghost zones reads %lld "
+            "point(s) of level %d that lie inside the domain but outside "
+            "every box of level %d, for example [%d:%d,%d:%d,%d:%d]. Nothing "
+            "writes those points, so the prolongation reads undefined values. "
+            "%s",
+            patchdata.patch, level, level - 1, groupname, i, fba[i].smallEnd(0),
+            fba[i].bigEnd(0), fba[i].smallEnd(1), fba[i].bigEnd(1),
+            fba[i].smallEnd(2), fba[i].bigEnd(2), level, npoints, level - 1,
+            level - 1, first.smallEnd(0), first.bigEnd(0), first.smallEnd(1),
+            first.bigEnd(1), first.smallEnd(2), first.bigEnd(2), remedy);
+      }
+    }
+  }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2354,6 +2534,17 @@ void *SetupGH(tFleshConfig *fc, int convLevel, cGH *restrict cctkGH) {
   pp.add("amr.blocking_factor_y", blocking_factor_y);
   pp.add("amr.blocking_factor_z", blocking_factor_z);
   pp.add("amr.grid_eff", grid_efficiency);
+  if (ensure_proper_nesting) {
+    int n_proper = 1;
+    for (const nesting_shape_t &shape : get_nesting_shapes()) {
+      n_proper = std::max(n_proper, get_required_nesting(shape));
+    }
+    pp.add("amr.n_proper", n_proper);
+#pragma omp critical
+    CCTK_VINFO("Requiring %d coarse cells between the boundaries of successive "
+               "refinement levels (amr.n_proper)",
+               n_proper);
+  }
   if (poison_undefined_values) {
     // Tell AMReX to initialize FArrayBoxes with nans
     pp.add("fab.do_initval", true);
@@ -2368,6 +2559,8 @@ void *SetupGH(tFleshConfig *fc, int convLevel, cGH *restrict cctkGH) {
       std::vector<int>{max_tile_size_x, max_tile_size_y, max_tile_size_z});
 
   std::vector<char *> args;
+  // amrex::Initialize skips argv[0] as the program name
+  args.push_back(strdup("cactus"));
   for (std::size_t n = 0; n < 100; ++n)
     if (amrex_parameters[n][0])
       args.push_back(strdup(amrex_parameters[n]));

@@ -519,6 +519,11 @@ extern "C" CCTK_INT CarpetX_GetEpoch(void);
 // from a grep over `interface.ccl` (AMR-C7, `[P186]`).
 std::array<int, dim> get_group_fluxes(int gi);
 
+// Abort if prolongating into a level of this patch, including its ghost zones,
+// reads a point of the next coarser level that lies inside the domain but
+// outside that level's boxes.
+void check_proper_nesting(const GHExt::PatchData &patchdata);
+
 } // namespace CarpetX
 
 #endif // #ifndef CARPETX_CARPETX_DRIVER_HXX

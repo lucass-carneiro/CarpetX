@@ -339,6 +339,10 @@ CCTK_REAL grid_efficiency "Minimum AMR grid efficiency" STEERABLE=recover
   0.0:* :: ""
 } 0.7
 
+BOOLEAN ensure_proper_nesting "Enlarge coarser levels so that prolongation into each level and its ghost zones reads only points of the next coarser level; otherwise abort when it would not" STEERABLE=recover
+{
+} no
+
 CCTK_INT max_grid_size_x "Maximum grid size" STEERABLE=always
 {
   1:* :: "must be a multiple of the blocking factor"
