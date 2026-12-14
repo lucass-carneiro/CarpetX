@@ -152,11 +152,6 @@ template <typename T, int order, int centering> struct interpolator {
         vars(vars), derivs(derivs), allowed_boundaries(allowed_boundaries) {
   }
 
-  static constexpr T eps() {
-    using std::pow;
-    return pow(std::numeric_limits<T>::epsilon(), T(3) / 4);
-  }
-
   // TODO: Check whether interpolated variables are valid
 
   // Base case: only access a grid point
