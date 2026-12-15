@@ -1912,6 +1912,9 @@ int Initialise(tFleshConfig *config) {
     CCTK_VINFO("Recovering from checkpoint...");
 
     RecoverGridStructure(cctkGH);
+    for (const auto &patchdata : ghext->patchdata) {
+      check_proper_nesting(patchdata, true);
+    }
 
     assert(!active_levels);
     active_levels = std::make_optional<active_levels_t>();

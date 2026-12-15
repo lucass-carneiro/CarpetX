@@ -812,12 +812,24 @@ int get_required_nesting(const nesting_shape_t &shape) {
   return nesting;
 }
 
+// The nesting that every grid function group needs; levels separated by this
+// many coarse cells are properly nested for all of them
+int get_max_required_nesting() {
+  int nesting = 1;
+  for (const nesting_shape_t &shape : get_nesting_shapes()) {
+    nesting = std::max(nesting, get_required_nesting(shape));
+  }
+  return nesting;
+}
+
 } // namespace
 
-void check_proper_nesting(const GHExt::PatchData &patchdata) {
+void check_proper_nesting(const GHExt::PatchData &patchdata,
+                          const bool recovered) {
   DECLARE_CCTK_PARAMETERS;
 
   static const std::vector<nesting_shape_t> shapes = get_nesting_shapes();
+  static const int required = get_max_required_nesting();
 
   const CactusAmrCore &amrcore = *patchdata.amrcore;
   const int myproc = amrex::ParallelDescriptor::MyProc();
@@ -888,10 +900,16 @@ void check_proper_nesting(const GHExt::PatchData &patchdata) {
         for (const amrex::Box &box : uncovered) {
           npoints += box.numPts();
         }
-        const int required = get_required_nesting(shape);
         const char *const groupname = CCTK_FullGroupName(shape.groupindex);
         char remedy[600];
-        if (ensure_proper_nesting) {
+        if (recovered) {
+          std::snprintf(
+              remedy, sizeof remedy,
+              "This hierarchy was read from a checkpoint, which cannot be "
+              "enlarged before it is used; start from initial data, or from a "
+              "checkpoint whose levels are at least %d coarse cells apart.",
+              required);
+        } else if (ensure_proper_nesting) {
           std::snprintf(
               remedy, sizeof remedy,
               "CarpetX::ensure_proper_nesting = yes asked AMReX for at "
@@ -2535,10 +2553,7 @@ void *SetupGH(tFleshConfig *fc, int convLevel, cGH *restrict cctkGH) {
   pp.add("amr.blocking_factor_z", blocking_factor_z);
   pp.add("amr.grid_eff", grid_efficiency);
   if (ensure_proper_nesting) {
-    int n_proper = 1;
-    for (const nesting_shape_t &shape : get_nesting_shapes()) {
-      n_proper = std::max(n_proper, get_required_nesting(shape));
-    }
+    const int n_proper = get_max_required_nesting();
     pp.add("amr.n_proper", n_proper);
 #pragma omp critical
     CCTK_VINFO("Requiring %d coarse cells between the boundaries of successive "
