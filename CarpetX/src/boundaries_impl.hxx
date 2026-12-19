@@ -35,7 +35,9 @@ constexpr int NEG = -1, INT = 0, POS = +1;
 template <int NI, int NJ, int NK>
 void BoundaryCondition::apply_on_face() const {
   constexpr Arith::vect<int, dim> inormal{NI, NJ, NK};
-  static_assert(!all(inormal == 0));
+  // Without the explicit vect, nvcc finds the call ambiguous with CUDA's global
+  // all(bool) and any(bool). The same applies to the assertions further below.
+  static_assert(!all(Arith::vect<bool, dim>(inormal == 0)));
 
   using std::max, std::min;
   Arith::vect<int, dim> bmin, bmax;
@@ -394,7 +396,7 @@ void BoundaryCondition::apply_on_face_symbcxyz(
     const Arith::vect<int, dim> &bmin,
     const Arith::vect<int, dim> &bmax) const {
   constexpr Arith::vect<int, dim> inormal{NI, NJ, NK};
-  static_assert(!all(inormal == 0));
+  static_assert(!all(Arith::vect<bool, dim>(inormal == 0)));
   constexpr Arith::vect<boundary_t, dim> boundaries{BCI, BCJ, BCK};
   constexpr Arith::vect<symmetry_t, dim> symmetries{SCI, SCJ, SCK};
 
@@ -405,7 +407,8 @@ void BoundaryCondition::apply_on_face_symbcxyz(
   const int cmax = ncomps;
 
   // Periodic symmetries should have been translated to `none`
-  static_assert(!any(symmetries == symmetry_t::periodic));
+  static_assert(
+      !any(Arith::vect<bool, dim>(symmetries == symmetry_t::periodic)));
 
   /*
    * symmetry_t::interpatch must never reach this function. The fix in
@@ -413,7 +416,7 @@ void BoundaryCondition::apply_on_face_symbcxyz(
    * symmetry_t::none before the template chain reaches here.
    */
   static_assert(
-      !any(symmetries == symmetry_t::interpatch),
+      !any(Arith::vect<bool, dim>(symmetries == symmetry_t::interpatch)),
       "symmetry_t::interpatch reached apply_on_face_symbcxyz. apply_on_face "
       "must always map interpatch to symmetry_t::none.");
 
@@ -422,7 +425,7 @@ void BoundaryCondition::apply_on_face_symbcxyz(
    * forwarded for actual BC application.
    */
   static_assert(
-      !any(boundaries == boundary_t::symmetry_boundary),
+      !any(Arith::vect<bool, dim>(boundaries == boundary_t::symmetry_boundary)),
       "boundary_t::symmetry_boundary reached apply_on_face_symbcxyz. This "
       "sentinel type must not be used for actual BC application.");
 
