@@ -1625,35 +1625,61 @@ void CarpetX::InterpolationSetup::Interpolate(
   // A record is the nvars values only.  The receiver already knows each
   // record's query point from the layout, so no id travels with it.
   const long long record_size = (long long)nvars;
-  long long total_send = 0;
-  for (const int count : send_counts)
-    total_send += count;
-  {
-    const long long most = std::max(total_send, (long long)npoints);
-    if (record_size * most > std::numeric_limits<int>::max())
-      CCTK_VERROR("Interpolation send layout: %lld record(s) of %lld doubles "
-                  "are more than an int can count",
-                  most, record_size);
+  const long long total_send = send_slots.size();
+  const long long most = std::max<long long>(total_send, npoints);
+  constexpr long long max_count = std::numeric_limits<int>::max();
+  if (record_size < 0 || record_size > max_count ||
+      record_size * most > max_count) {
+    CCTK_VERROR("Interpolation layout: %lld record(s) of %lld doubles "
+                "cannot be represented by MPI int counts",
+                most, record_size);
   }
+  const std::size_t send_size = record_size * total_send;
+  const std::size_t recv_size = record_size * npoints;
   std::size_t itile = 0, iparticle = 0;
 
-  // Release first so a smaller call does not retain a larger allocation.
-  timers.buffers.start();
-  if (sendbuf.size() != std::size_t(record_size * total_send)) {
-    std::vector<CCTK_REAL>().swap(sendbuf);
-    sendbuf.resize(record_size * total_send);
-  }
-  timers.buffers.stop();
-  // Detect unwritten slots before stale values can be sent as plausible data.
+  std::vector<CCTK_REAL> local_recvbuf;
+#ifdef AMREX_USE_GPU
+  constexpr bool retain = false;
+  auto &recvbuf = local_recvbuf;
+#else
+  const bool retain = require_level0_donors;
+  auto &recvbuf = retain ? interpatch_recvbuf : local_recvbuf;
+#endif
+
   // Arithmetic cannot produce the signalling NaN used as the sentinel.
-  constexpr std::uint64_t stale_bits = 0x7ff4'0053'5441'4c45ULL; // sNaN "STALE"
-  if (verify_layout) {
-    CCTK_REAL stale;
-    static_assert(sizeof stale == sizeof stale_bits);
-    std::memcpy(&stale, &stale_bits, sizeof stale);
-    std::fill(sendbuf.begin(), sendbuf.end(), stale);
-  }
-  CCTK_REAL *const send_values = sendbuf.empty() ? nullptr : sendbuf.data();
+  constexpr std::uint64_t stale_bits = 0x7ff4005354414c45ULL; // sNaN "STALE"
+  const auto prepare = [&](std::vector<CCTK_REAL> &buffer, std::size_t size) {
+    timers.buffers.start();
+    // Only the active prefix is overwritten. Keep the tail constructed.
+    if (retain ? buffer.size() < size : buffer.size() != size) {
+      std::vector<CCTK_REAL>().swap(buffer);
+      buffer.resize(size);
+    }
+    timers.buffers.stop();
+    if (verify_layout && size > 0) {
+      CCTK_REAL stale;
+      static_assert(sizeof stale == sizeof stale_bits);
+      std::memcpy(&stale, &stale_bits, sizeof stale);
+      std::fill_n(buffer.begin(), size, stale);
+    }
+  };
+  const auto check_written = [&](const std::vector<CCTK_REAL> &buffer,
+                                 std::size_t size, const char *direction) {
+    const std::size_t width = record_size;
+    for (std::size_t k = 0; k < size; ++k) {
+      std::uint64_t bits;
+      std::memcpy(&bits, &buffer[k], sizeof bits);
+      if (bits == stale_bits) {
+        CCTK_VERROR("Interpolation %s layout: unwritten value %zu of record "
+                    "%zu (%zu active values)",
+                    direction, k % width, k / width, size);
+      }
+    }
+  };
+
+  prepare(sendbuf, send_size);
+  CCTK_REAL *const send_values = send_size ? sendbuf.data() : nullptr;
 
   // Interpolate
   constexpr int tl = 0;
@@ -1760,7 +1786,7 @@ void CarpetX::InterpolationSetup::Interpolate(
         // Check against independent scratch storage to verify slot addressing
         // as well as the fused kernel's arithmetic.
         const result_sink<CCTK_REAL> send_sink{
-            send_values, send_slots.data() + particle0,
+            send_values, np > 0 ? send_slots.data() + particle0 : nullptr,
             std::ptrdiff_t(record_size), 1};
         const bool legacy_to_scratch = fused_tile && kernel == kernel_t::check;
         std::vector<CCTK_REAL> scratch(legacy_to_scratch ? std::size_t(nvars) * np
@@ -2010,25 +2036,7 @@ void CarpetX::InterpolationSetup::Interpolate(
   }
 
   if (verify_layout) {
-    long long nstale = 0, first = -1;
-    for (std::size_t k = 0; k < sendbuf.size(); ++k) {
-      std::uint64_t bits;
-      std::memcpy(&bits, &sendbuf[k], sizeof bits);
-      if (bits == stale_bits) {
-        if (first < 0)
-          first = k;
-        ++nstale;
-      }
-    }
-    if (nstale > 0) {
-      std::fflush(nullptr);
-      CCTK_VERROR("Interpolation send layout: this call left %lld of the %zu "
-                  "value(s) of its send buffer unwritten; the first is value "
-                  "%lld of record %lld, so that record would have been sent "
-                  "with what the previous call left there",
-                  nstale, sendbuf.size(), first % record_size,
-                  first / record_size);
-    }
+    check_written(sendbuf, send_size, "send");
   }
 
   // Say which kernel ran, whichever it is: this line is the only record of
@@ -2091,10 +2099,10 @@ void CarpetX::InterpolationSetup::Interpolate(
                     exchanged.at(p), p, recv_counts.at(p), record_size);
   }
 
-  // Allocate per call so idle setups retain only the send buffer.
-  timers.buffers.start();
-  std::vector<CCTK_REAL> recvbuf(total_recvcount);
-  timers.buffers.stop();
+  if (std::size_t(total_recvcount) != recv_size) {
+    CCTK_ERROR("Interpolation receive count disagrees with the query count");
+  }
+  prepare(recvbuf, recv_size);
   timers.alltoallv.start();
   MPI_Alltoallv(sendbuf.data(), sendcounts.data(), senddispls.data(), datatype,
                 recvbuf.data(), recvcounts.data(), recvdispls.data(), datatype,
@@ -2102,6 +2110,7 @@ void CarpetX::InterpolationSetup::Interpolate(
   timers.alltoallv.stop();
   const Interval interval_unpack(timers.unpack);
   if (verify_layout) {
+    check_written(recvbuf, recv_size, "receive");
     // The record destinations must still be the permutation of query points
     // that the constructor proved, since the parallel scatter relies on it.
     std::vector<char> seen(npoints, 0);
@@ -2129,15 +2138,17 @@ void CarpetX::InterpolationSetup::Interpolate(
   // destinations are distinct, so the scatter runs in parallel.
   CCTK_REAL *const restrict *const restrict resultptrs =
       static_cast<CCTK_REAL *const *>(resultptrs_);
-  if (int(recvbuf.size()) != nvars * npoints)
-    CCTK_ERROR("Internal error");
+  if (nvars == 0) {
+    return;
+  }
 #pragma omp parallel for
   for (int n = 0; n < npoints; ++n) {
     const int idx = arrival_ids[n];
     const CCTK_REAL *restrict const rec =
         recvbuf.data() + std::ptrdiff_t(n) * nvars;
-    for (int v = 0; v < nvars; ++v)
+    for (int v = 0; v < nvars; ++v) {
       resultptrs[v][idx] = rec[v];
+    }
   }
 
   // Apply symmetries to interpolated values

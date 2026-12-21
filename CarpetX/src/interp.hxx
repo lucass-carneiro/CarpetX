@@ -70,9 +70,11 @@ private:
   // The source index of each record received, in arrival order: [npoints]
   std::vector<int> arrival_ids;
 
-  // Reuse storage across calls with the same record size.
-  // Mutable because Interpolate is const; callers must use a setup serially.
+  // Interpolate is const but calls on a setup must be serialized.
   mutable std::vector<CCTK_REAL> sendbuf;
+#ifndef AMREX_USE_GPU
+  mutable std::vector<CCTK_REAL> interpatch_recvbuf;
+#endif
 
 public:
 
