@@ -1635,24 +1635,32 @@ void CarpetX::InterpolationSetup::Interpolate(
                 most, record_size);
   }
   const std::size_t send_size = record_size * total_send;
-  const std::size_t recv_size = record_size * npoints;
   std::size_t itile = 0, iparticle = 0;
 
   std::vector<CCTK_REAL> local_recvbuf;
 #ifdef AMREX_USE_GPU
-  constexpr bool retain = false;
+  constexpr bool cpu_interpatch = false;
   auto &recvbuf = local_recvbuf;
 #else
-  const bool retain = require_level0_donors;
-  auto &recvbuf = retain ? interpatch_recvbuf : local_recvbuf;
+  const bool cpu_interpatch = require_level0_donors;
+  auto &recvbuf = cpu_interpatch ? interpatch_recvbuf : local_recvbuf;
 #endif
+
+  const int self = cpu_interpatch ? amrex::ParallelDescriptor::MyProc() : -1;
+  const int local_count = cpu_interpatch ? recv_counts.at(self) : 0;
+  const int local_begin = cpu_interpatch ? recv_displs.at(self) : 0;
+  const int local_send = cpu_interpatch ? send_displs.at(self) : 0;
+  if (cpu_interpatch && send_counts.at(self) != local_count) {
+    CCTK_ERROR("Interpolation layout: inconsistent self record counts");
+  }
+  const std::size_t recv_size = record_size * (npoints - local_count);
 
   // Arithmetic cannot produce the signalling NaN used as the sentinel.
   constexpr std::uint64_t stale_bits = 0x7ff4005354414c45ULL; // sNaN "STALE"
   const auto prepare = [&](std::vector<CCTK_REAL> &buffer, std::size_t size) {
     timers.buffers.start();
     // Only the active prefix is overwritten. Keep the tail constructed.
-    if (retain ? buffer.size() < size : buffer.size() != size) {
+    if (cpu_interpatch ? buffer.size() < size : buffer.size() != size) {
       std::vector<CCTK_REAL>().swap(buffer);
       buffer.resize(size);
     }
@@ -2073,7 +2081,7 @@ void CarpetX::InterpolationSetup::Interpolate(
   std::vector<int> sendcounts(nprocs);
   std::vector<int> senddispls(nprocs);
   for (int p = 0; p < nprocs; ++p) {
-    sendcounts.at(p) = int(record_size * send_counts.at(p));
+    sendcounts.at(p) = p == self ? 0 : int(record_size * send_counts.at(p));
     senddispls.at(p) = int(record_size * send_displs.at(p));
   }
   // The layout already fixes how many records arrive from each process, so no
@@ -2082,7 +2090,7 @@ void CarpetX::InterpolationSetup::Interpolate(
   std::vector<int> recvdispls(nprocs);
   int total_recvcount = 0;
   for (int p = 0; p < nprocs; ++p) {
-    recvcounts.at(p) = int(record_size * recv_counts.at(p));
+    recvcounts.at(p) = p == self ? 0 : int(record_size * recv_counts.at(p));
     recvdispls.at(p) = total_recvcount;
     total_recvcount += recvcounts.at(p);
   }
@@ -2092,22 +2100,26 @@ void CarpetX::InterpolationSetup::Interpolate(
     MPI_Alltoall(sendcounts.data(), 1, MPI_INT, exchanged.data(), 1, MPI_INT,
                  comm);
     timers.alltoall.stop();
-    for (int p = 0; p < nprocs; ++p)
-      if (exchanged.at(p) != recvcounts.at(p))
-        CCTK_VERROR("Interpolation send layout: this call receives %d double(s) "
-                    "from process %d, but the layout says %d record(s) of %lld",
-                    exchanged.at(p), p, recv_counts.at(p), record_size);
+    for (int p = 0; p < nprocs; ++p) {
+      if (exchanged.at(p) != recvcounts.at(p)) {
+        CCTK_VERROR("Interpolation layout: received count %d from process %d, "
+                    "expected %d",
+                    exchanged.at(p), p, recvcounts.at(p));
+      }
+    }
   }
 
   if (std::size_t(total_recvcount) != recv_size) {
     CCTK_ERROR("Interpolation receive count disagrees with the query count");
   }
   prepare(recvbuf, recv_size);
-  timers.alltoallv.start();
-  MPI_Alltoallv(sendbuf.data(), sendcounts.data(), senddispls.data(), datatype,
-                recvbuf.data(), recvcounts.data(), recvdispls.data(), datatype,
-                comm);
-  timers.alltoallv.stop();
+  if (!cpu_interpatch || nprocs > 1) {
+    timers.alltoallv.start();
+    MPI_Alltoallv(sendbuf.data(), sendcounts.data(), senddispls.data(),
+                  datatype, recvbuf.data(), recvcounts.data(),
+                  recvdispls.data(), datatype, comm);
+    timers.alltoallv.stop();
+  }
   const Interval interval_unpack(timers.unpack);
   if (verify_layout) {
     check_written(recvbuf, recv_size, "receive");
@@ -2144,8 +2156,14 @@ void CarpetX::InterpolationSetup::Interpolate(
 #pragma omp parallel for
   for (int n = 0; n < npoints; ++n) {
     const int idx = arrival_ids[n];
+    // Arrival IDs include the self segment, whose values stay in send order.
+    const bool local = n >= local_begin && n < local_begin + local_count;
+    const int slot = local             ? local_send + (n - local_begin)
+                     : n < local_begin ? n
+                                       : n - local_count;
     const CCTK_REAL *restrict const rec =
-        recvbuf.data() + std::ptrdiff_t(n) * nvars;
+        (local ? sendbuf.data() : recvbuf.data()) +
+        std::ptrdiff_t(slot) * nvars;
     for (int v = 0; v < nvars; ++v) {
       resultptrs[v][idx] = rec[v];
     }
